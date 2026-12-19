@@ -1,0 +1,17 @@
+# ESPHome secrets — never commit
+secrets.yaml
+
+# ESPHome build artifacts
+.esphome/
+*.bin
+
+# Python / tooling
+__pycache__/
+*.pyc
+.venv/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
