@@ -1,6 +1,6 @@
 # garage-esp32-flinx
 
-ESPHome firmware for the **Forcedoor F-LinX** Wi-Fi dongle, replacing the stock cloud firmware so the garage/workshop motor is controlled entirely locally through [Home Assistant](https://www.home-assistant.io/) — no vendor cloud, no F-LinX app.
+ESPHome firmware for the **Forcedoor F-LinX** Wi-Fi dongle, replacing the stock cloud firmware so the garage motor is controlled entirely locally through [Home Assistant](https://www.home-assistant.io/) — no vendor cloud, no F-LinX app.
 
 Unlike the hardware-replacement approach, this **reflashes the dongle you already have**. The stock dongle is an ESP32-C3 module, so ESPHome drops straight onto it and talks to the motor over the same serial protocol the stock firmware used.
 
