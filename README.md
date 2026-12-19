@@ -47,6 +47,9 @@ The stock F-LinX dongle (board marked `10405023-V1.0 FORCE DOOR`) carries:
 - **LED** light (the motor unit's status light)
 - Standard diagnostics (IP, RSSI, uptime, restart)
 
+<img width="395" height="1207" alt="image" src="https://github.com/user-attachments/assets/1a06bfec-2f09-48c7-9282-75ad4b20c63e" />
+
+
 Position control has no native motor command, so it is **closed-loop**: ESPHome sends open/close, watches the live position feedback, and sends stop at the target (±2 %, with a 60 s safety timeout). Expect a few percent of overshoot — the motor coasts after stop.
 
 ## Install
@@ -60,7 +63,7 @@ Position control has no native motor command, so it is **closed-loop**: ESPHome 
 
 ### 1. Back up the stock firmware first
 
-Do this before anything else — it is your only way back to F-LinX.
+Do this before anything else — it is your only way back to F-LinX.  Note that I found reading the firmware quite unreliable, even with the device powered from its own 5V supply.  This is possibly something you could deal with using a higher voltage supply given the normal 
 
 ```
 esptool --port COMx --before no-reset -b 115200 read-flash 0 ALL stock-backup.bin
@@ -79,6 +82,10 @@ esptool --port COMx --before no-reset -b 115200 read-flash 0 ALL stock-backup.bi
 `D` is ground — confirm continuity to the USB plug's GND pin before applying power.
 
 To enter the ROM bootloader: hold **GPIO9 to GND**, then power up (or tap **EN** to GND). Release 9 once connected. The chip only samples pin 9 at reset.
+
+Note - you can't get a dupont pin all the way through since the back of the ESP32 blocks them, so I soldered a temp header to the board. 
+
+<img width="607" height="445" alt="image" src="https://github.com/user-attachments/assets/fb9180fa-74d9-473a-943c-1781833005c1" />
 
 ### 3. Create `secrets.yaml`
 
