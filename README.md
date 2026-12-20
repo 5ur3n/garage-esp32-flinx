@@ -6,7 +6,7 @@ Unlike the hardware-replacement approach, this **reflashes the dongle you alread
 
 ## Credit
 
-This work stands on [**kratochvil-jan/garage-esp32**](https://github.com/kratochvil-jan/garage-esp32), who reverse-engineered the Forcedoor serial protocol (the `0x23`/`0x40` framing, the checksum, and the command set) by building a standalone ESP32 replacement board. The `uartex` configuration here is adapted directly from that project. Go star it.
+This work is derived from [**kratochvil-jan/garage-esp32**](https://github.com/kratochvil-jan/garage-esp32), who reverse-engineered the Forcedoor serial protocol (the `0x23`/`0x40` framing, the checksum, and the command set) by building a standalone ESP32 replacement board. The `uartex` configuration here is adapted directly from that project. Go star it.
 
 The differences in this repo:
 
