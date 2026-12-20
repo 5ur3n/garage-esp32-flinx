@@ -111,7 +111,7 @@ The dongle's ESP32-C3 has BLE, and these units sit at fixed, known points around
 
 ### 1. Back up the stock firmware first
 
-Do this before anything else — it is your only way back to F-LinX.  Note that I found reading the firmware quite unreliable, even with the device powered from its own 5V supply.  This is possibly something you could deal with using a higher voltage supply given the normal 
+Do this before anything else — it is your only way back to F-LinX.  Note that I found reading the firmware quite unreliable, even with the device powered from its own 5V supply.  This is possibly something you could deal with using a higher voltage supply given the normal supply to the dongle in the motor is 24 V: feeding 9–12 V into the USB plug's Vin (pin 1) rather than a bench 5 V lets the onboard XL1509 buck regulator source a steadier 3.3 V rail, which is almost certainly what the ESP needs to read flash cleanly. Keep GND, TX and RX to the adapter and share the ground. See [Troubleshooting → Power](#power--the-big-one) for the full story — chasing a clean, well-sourced rail was the single biggest fix for the read corruption.
 
 ```
 esptool --port COMx --before no-reset -b 115200 read-flash 0 ALL stock-backup.bin
