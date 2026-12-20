@@ -12,6 +12,8 @@ The differences in this repo:
 
 - Targets the **stock dongle hardware** (WT32C3-S6 / ESP32-C3) instead of a custom ESP32 board, with pins and UART parameters recovered from the stock firmware.
 - Adds a proper Home Assistant **cover** entity, **closed-loop position control**, a **partial-open-to-height** control, and software **auto-close**.
+- Adds a **non-destructive status poll** so the dongle learns the door's real position on boot without moving it (see *Reading position without moving the door*).
+- Turns each dongle into a **Bluetooth proxy / BLE scanner** for Home Assistant and [Bermuda](https://github.com/agittins/bermuda), since they sit at fixed points around the property.
 - Uses a maintained, recent tag of the [`uartex`](https://github.com/eigger/espcomponents) external component (the original pinned tag no longer builds on current ESPHome).
 
 ## Hardware
@@ -31,12 +33,32 @@ The stock F-LinX dongle (board marked `10405023-V1.0 FORCE DOOR`) carries:
 ### Motor link (recovered from stock firmware `door_hub` v3.1.8)
 
 - **UART1**, **TX = GPIO6**, **RX = GPIO7**, **115200 8N1**
-- Command frame: `0x23`, length, `0x41`, `<cmd>`, `<arg>`, checksum, `0x0D`
+- Command frame: `0x23 0x07 0x41 <cmd> <arg>` + checksum + `0x0D`
 - Status frame header `0x40 0x11`, 17 bytes, footer `0x0D`
 - Checksum = `sum(bytes) & 0xFF`
-- Commands: `0x00` open · `0x01` stop · `0x02` close · `0x03` partial (preset) · `0xF0`/`0xF1` LED on/off
 
-> Note: `0x03` (the motor's own partial-open preset) did **not** work on the unit tested here. Partial positioning is done in software instead (see below).
+Command set (subcommand byte, family `0x41`), confirmed by disassembling a flash dump and matching against live UART captures:
+
+| cmd | action |
+|-----|--------|
+| `0x00` | open |
+| `0x01` | stop |
+| `0x02` | close |
+| `0x03` | partial-open (motor's own preset) |
+| `0xF0` | unit LED on |
+| `0xF1` | unit LED off |
+
+> Note: `0x03` carries **no value** — it is a fixed preset, and no command was found on the dongle side to read or set its height. The preset itself did not do anything useful on the unit tested here, so partial positioning is done in software instead (see *Position control*).
+
+### How the motor talks back — the important part
+
+Three behaviours drive the whole design, and none are obvious:
+
+1. **The motor is silent when idle.** It streams status frames only while the door is physically moving. Sitting still, it says nothing.
+2. **It replies only to a command that changes its state.** `stop` when already stopped, `LED on` when the LED is already on — no reply. A command that *does* change something draws exactly one status frame back.
+3. **Every status frame carries the live position**, at byte 11 of the payload (after the `0x40 0x11` header is stripped) — *including* the short frame the motor sends to acknowledge an LED command. Verified: an `LED off` ack reported `0x60` = 96 % while the door physically sat at 96 %.
+
+The operation state is byte 1 of the 14-byte payload: `0x00` opening · `0x01` stopped · `0x02` closing.
 
 ## What you get in Home Assistant
 
@@ -44,13 +66,39 @@ The stock F-LinX dongle (board marked `10405023-V1.0 FORCE DOOR`) carries:
 - **Door status** (%) and **Operation** (Opening / Closing / Stopped) sensors
 - **Partial height** (cm) number + **Go to partial height** button
 - **Auto-close delay** (seconds) number — software auto-close (0 = disabled)
-- **LED** light (the motor unit's status light)
+- **Request status** button — the non-destructive LED poll (see below)
+- **Debug logging** switch — raises the *local* log to DEBUG on demand; the per-frame UART log is kept out of HA's recorder by default
+- A **Bluetooth proxy** feeding Home Assistant / Bermuda
 - Standard diagnostics (IP, RSSI, uptime, restart)
+
+The two top board LEDs indicate link state: **off** when connected, **flashing** when Wi-Fi/API is down, a **single pulse** on motor activity. The motor unit's own LED is used internally for the status poll and is not exposed.
 
 <img width="395" height="1207" alt="image" src="https://github.com/user-attachments/assets/1a06bfec-2f09-48c7-9282-75ad4b20c63e" />
 
 
-Position control has no native motor command, so it is **closed-loop**: ESPHome sends open/close, watches the live position feedback, and sends stop at the target (±2 %, with a 60 s safety timeout). Expect a few percent of overshoot — the motor coasts after stop.
+## Position control
+
+Position has no native motor command, so it is **closed-loop**: ESPHome sends open/close, watches the live position feedback, and sends stop at the target (±2 %, with a 60 s safety timeout). Expect a few percent of overshoot — the motor coasts after stop.
+
+## Reading position without moving the door
+
+On boot — and whenever Home Assistant restarts the dongle — the integration needs the door's current position, but the idle motor won't volunteer it (behaviour #1 above), and the obvious trick (send `close`; a normally-closed door doesn't move; read the ack) **nudges the door ~1 %** every time if it happens to be open.
+
+Because the motor answers any *state change* (behaviour #2) and every answer carries position (#3), the fix is to toggle something harmless: the config pulses the **unit LED `on → off → on`** (three writes, ~500 ms apart). Whatever state the LED started in, at least one of those is a real transition, so the motor replies with a full status frame — **zero door motion**.
+
+Supporting pieces:
+
+- Exposed as a **Request status** button, and run automatically ~5 s after boot.
+- A **watchdog** retries the poll every few minutes *only while position is still unknown* — the motor isn't always responsive the instant the dongle boots. Once a frame arrives the sensor holds its value, so the watchdog never fires during normal idle.
+
+## Bluetooth proxy (Bermuda)
+
+The dongle's ESP32-C3 has BLE, and these units sit at fixed, known points around the property — good stationary receivers. The config enables `esp32_ble_tracker` + `bluetooth_proxy` so each dongle doubles as a Home Assistant Bluetooth proxy and a scanner for the [Bermuda](https://github.com/agittins/bermuda) trilateration/presence integration, where it registers automatically.
+
+- **Active scanning** (`esp32_ble_tracker` `active: true`) — catches scan-response data, so BTHome **broadcast** devices (e.g. Shelly BLU buttons) relay reliably and discover cleanly.
+- **Non-connectable proxy** (`bluetooth_proxy: active: false`) — forwards advertisements only, no outbound GATT connections. The single-core C3 shares one radio between Wi-Fi and BLE and has limited RAM; dropping connectable proxying keeps it stable and keeps Wi-Fi / door-control latency low. Flip to `active: true` only if you need a connectable sensor proxied through a door node.
+
+> Trilateration needs ≥3 scanners that can hear the same beacon. Several dongles clustered around one area give good coverage *there*; whole-property positioning wants more scanners spread out.
 
 ## Install
 
@@ -155,6 +203,27 @@ On Windows, watch for a **stale `espefuse.exe`/`esptool.exe`** from an old Visua
 ```
 & "C:\path\to\python.exe" -m esptool ...
 ```
+
+### Build fails on Windows: `ninja: error: 'C:/Users/<First'` or CMake source-mismatch
+
+**Symptom:** the ESP-IDF build dies with a truncated path like `ninja: error: 'C:/Users/John', needed by '.../sections.ld', missing`, or later `CMake Error: The source "..." does not match the source "..." used to generate cache`.
+
+**Cause:** a **space in your Windows username**. ESP-IDF's build system (ldgen, ninja dependency files) doesn't quote paths, and it breaks on the space the moment it touches ESPHome's IDF framework/toolchain cache — which lives under your user profile (`C:\Users\First Last\AppData\Local\esphome\...`) **even if your project folder has no spaces**.
+
+**Fix:** relocate ESPHome's IDF cache and ccache to a space-free path, persistently:
+
+```powershell
+[Environment]::SetEnvironmentVariable('ESPHOME_ESP_IDF_PREFIX','C:\esp\idf','User')
+[Environment]::SetEnvironmentVariable('CCACHE_DIR','C:\esp\ccache','User')
+```
+
+Open a **new** shell (so the vars apply), then delete the build tree once:
+
+```powershell
+Remove-Item -Recurse -Force .esphome\build
+```
+
+The stale `.esphome\build` is what triggers the CMake "does not match the source" error — its cache still pins the old profile path. The next build re-downloads IDF to `C:\esp\idf` (one-time, a few hundred MB) and compiles clean.
 
 ### Build fails: `'UARTExSensor' has no member named 'raw_state'`
 

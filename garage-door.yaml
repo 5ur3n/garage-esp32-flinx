@@ -10,9 +10,8 @@
 # secrets.yaml needs: wifi_ssid, wifi_password, ota_password, esp_key (32-byte base64)
 
 substitutions:
-  friendly: "Workshop Door 1"
-  uniquename: "workshop-door-1"
-  loglevel: INFO
+  friendly: "Garage Door"
+  uniquename: "garage-door"
   apikey: !secret esp_key
   wifi_ssid: !secret wifi_ssid
   wifi_password: !secret wifi_password
@@ -23,6 +22,9 @@ substitutions:
   # MEASURE THIS: full travel of the door, fully closed -> fully open, in cm.
   # Used to map "partial height (cm)" onto the motor's 0-100% position feedback.
   door_full_travel_cm: "220"
+  # Status-poll tuning
+  refresh_step_ms: "500"       # gap between LED toggles; each state change must register distinctly
+  unknown_timeout_min: "3"     # force a poll if status is still unknown after this many minutes
 
 esp32:
   board: esp32-c3-devkitm-1
@@ -37,9 +39,21 @@ esphome:
   project:
     name: "${device_make}.${device_name}"
     version: "${sw_version}"
+  on_boot:
+    # On init, fetch the door's current position via the LED-toggle status poll
+    # (zero door motion). Best-effort; the watchdog retries if the motor is not
+    # yet responsive at boot.
+    priority: -200
+    then:
+      - delay: 5s
+      - logger.log:
+          level: INFO
+          format: "Boot status poll (LED toggle)"
+      - script.execute: status_refresh
 
 logger:
-  level: "${loglevel}"
+  level: DEBUG            # compile-time ceiling, so the Debug switch can raise to it at runtime
+  initial_level: INFO     # boots quiet; HA event history stays clean
   # GPIO6/7 are the motor UART, not the log UART, so USB-serial logging is fine.
 
 api:
@@ -62,6 +76,18 @@ wifi:
     password: "${wifi_password}"
 
 captive_portal:
+
+# ---- Bluetooth proxy (Bermuda BLE trilateration scanner) --------------------
+# Fixed-location BLE receiver for Bermuda. Active scanning (catches scan-response
+# data -> reliable Shelly BLU / BTHome button relaying and clean discovery), but
+# a NON-CONNECTABLE proxy (advertisement relaying only) to keep C3 RAM low.
+esp32_ble_tracker:
+  scan_parameters:
+    interval: 1100ms
+    window: 1100ms
+    active: true
+bluetooth_proxy:
+  active: false
 
 # ---- Motor UART -------------------------------------------------------------
 uart:
@@ -102,7 +128,8 @@ uartex:
   error:
     disabled: False
   log:
-    disabled: False
+    disabled: True     # Option B: frame log kept OUT of HA history. Local USB/network log
+                       # (uart debug, DEBUG level) carries frames when "Debug logging" is on.
 
 # ---- Diagnostics (standard) -------------------------------------------------
 text_sensor:
@@ -130,6 +157,8 @@ text_sensor:
       return std::string("Unknown len") + std::to_string(len);
     on_value:
       then:
+        # Pulse the top board LEDs on every state change (command activity).
+        - script.execute: pulse_led
         # Start the auto-close countdown whenever the door comes to rest.
         # Position is deliberately NOT checked here: when the door halts
         # mid-travel the "Stopped" event can beat the position publish, so a
@@ -176,6 +205,13 @@ binary_sensor:
   - platform: status
     name: "Status"
     id: sensor_status
+    on_press:        # API connected -> LEDs off
+      then:
+        - lambda: 'id(is_connected) = true;'
+        - output.turn_off: led_out
+    on_release:      # disconnected -> the flash interval takes over
+      then:
+        - lambda: 'id(is_connected) = false;'
 
 # ---- Config inputs ----------------------------------------------------------
 number:
@@ -202,6 +238,7 @@ number:
     optimistic: true
     restore_value: true
     icon: "mdi:timer-lock-outline"
+
 
 # ---- Closed-loop position scripts -------------------------------------------
 script:
@@ -245,6 +282,32 @@ script:
             - uartex.write: { id: bus_uartex, data: [0x23, 0x07, 0x41, 0x02, 0x00] }   # CLOSE
             - logger.log: "Auto-close fired"
 
+  # Status refresh: LED on -> off -> on. Each real LED state change makes the
+  # motor reply with a full status frame (position + operation). ZERO door
+  # motion -- replaces the old Close->Stop nudge. Ends with the motor LED on.
+  # Drives the boot poll, the Request status button, and the watchdog.
+  - id: status_refresh
+    mode: restart
+    then:
+      - uartex.write: { id: bus_uartex, data: [0x23, 0x07, 0x41, 0xF0, 0x00] }   # LED on
+      - delay: ${refresh_step_ms}ms
+      - uartex.write: { id: bus_uartex, data: [0x23, 0x07, 0x41, 0xF1, 0x00] }   # LED off
+      - delay: ${refresh_step_ms}ms
+      - uartex.write: { id: bus_uartex, data: [0x23, 0x07, 0x41, 0xF0, 0x00] }   # LED on
+
+  # Single pulse of the top board LEDs (GPIO4) on command activity.
+  # Guarded by is_connected so it never fights the disconnected-flash interval.
+  - id: pulse_led
+    mode: restart
+    then:
+      - if:
+          condition:
+            lambda: 'return id(is_connected);'
+          then:
+            - output.turn_on: led_out
+            - delay: 150ms
+            - output.turn_off: led_out
+
 # ---- Cover entity -----------------------------------------------------------
 cover:
   - platform: template
@@ -272,6 +335,13 @@ button:
   - platform: restart
     name: "Restart"
     id: button_restart
+
+  - platform: template
+    name: "Request status"
+    id: button_req_status
+    icon: "mdi:sync"
+    on_press:
+      - script.execute: status_refresh
 
   - platform: template
     name: "Open"
@@ -303,9 +373,30 @@ button:
           id: go_to_position
           target: !lambda 'return id(partial_height_cm).state / ${door_full_travel_cm} * 100.0;'
 
+# ---- Debug logging toggle ---------------------------------------------------
+# OFF (default): logger at INFO, HA history clean. ON: logger at DEBUG, so UART
+# frames show in the local USB/network log. Neither state touches HA history.
+switch:
+  - platform: template
+    name: "Debug logging"
+    id: sw_debug
+    icon: "mdi:bug-outline"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    turn_on_action:
+      - logger.set_level:
+          level: DEBUG
+      - logger.log: { level: INFO, format: "Debug logging ON (frames -> local log)" }
+    turn_off_action:
+      - logger.set_level:
+          level: INFO
+      - logger.log: { level: INFO, format: "Debug logging OFF" }
+
 light:
   - platform: uartex
     name: "LED"
+    internal: true          # used internally for the status poll; hidden from HA so polls don't clutter history
     state:
       data: [0x00]
       mask: [0x00]
@@ -319,3 +410,60 @@ light:
       data: [0x23, 0x07, 0x41, 0xf0, 0x00]
     command_off:
       data: [0x23, 0x07, 0x41, 0xf1, 0x00]
+
+# ---- Top board LEDs (D1 + D2, GPIO4, active-low) ----------------------------
+# One pin drives both top LEDs:
+#   - connected      -> off
+#   - disconnected   -> flashing (interval below)
+#   - command in     -> single pulse (pulse_led, only while connected)
+output:
+  - platform: gpio
+    id: led_out
+    pin:
+      number: GPIO4
+      inverted: true
+
+globals:
+  - id: is_connected
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: unknown_mins
+    type: int
+    restore_value: no
+    initial_value: '0'
+
+interval:
+  - interval: 500ms
+    then:
+      - if:
+          condition:
+            lambda: 'return !id(is_connected);'
+          then:
+            - output.turn_on: led_out
+            - delay: 250ms
+            - output.turn_off: led_out
+
+  # Watchdog: while status has never been received (HA "unknown"), retry the poll
+  # every ${unknown_timeout_min} min. Once a frame arrives the sensor holds its
+  # value, so this does NOT fire during normal idle (silent motor, known pos).
+  - interval: 60s
+    then:
+      - if:
+          condition:
+            lambda: 'return !id(door_position).has_state();'
+          then:
+            - lambda: 'id(unknown_mins) += 1;'
+            - if:
+                condition:
+                  lambda: 'return id(unknown_mins) >= ${unknown_timeout_min};'
+                then:
+                  - logger.log:
+                      level: INFO
+                      format: "Forced status refresh: status unknown for %d min"
+                      args: [ 'id(unknown_mins)' ]
+                  - script.execute: status_refresh
+                  - lambda: 'id(unknown_mins) = 0;'
+          else:
+            - lambda: 'id(unknown_mins) = 0;'
+
